@@ -3,14 +3,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "./hooks/sound.sh",
+        "command": "node ./hooks/sound.mjs",
         "timeout": 5
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "./hooks/sound.sh",
+        "command": "node ./hooks/sound.mjs",
         "timeout": 5
       }
     ],
@@ -20,7 +20,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "./hooks/sound.sh",
+            "command": "node ./hooks/sound.mjs",
             "timeout": 5
           }
         ]
@@ -32,7 +32,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "./hooks/sound.sh",
+            "command": "node ./hooks/sound.mjs",
             "timeout": 5
           }
         ]
@@ -41,7 +41,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "./hooks/sound.sh",
+        "command": "node ./hooks/sound.mjs",
         "timeout": 5
       }
     ]
