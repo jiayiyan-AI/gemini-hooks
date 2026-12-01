@@ -1,0 +1,8 @@
+{
+  "name": "chime",
+  "description": "Speaks the session/project title by default when the main agent finishes its turn, needs your decision, or stops with an error (GEMINI_CHIME_SAY=1), or plays configurable macOS sounds (Hero/Ping/Basso when GEMINI_CHIME_SAY=0). Also syncs the terminal tab title with project + status. macOS only; needs jq.",
+  "version": "1.0.0",
+  "author": {
+    "name": "yanjiayi"
+  }
+}
