@@ -21,6 +21,7 @@
  *   GEMINI_CHIME_ASK_DEDUP=10        seconds one ASK episode stays deduplicated
  *   GEMINI_CHIME_DONE_DELAY=3        seconds DONE waits for a follow-up invocation
  *   GEMINI_CHIME_TAB_TITLE=1         macOS: sync terminal tab title via OSC 1 (0 disables)
+ *   GEMINI_CHIME_KEEP_AWAKE=1        prevent system idle sleep while agent is busy (0 disables)
  *   GEMINI_CHIME_LOG=<path>          append a diagnostic line per cue
  *   GEMINI_CHIME_CONFIG=<path>       config file (default: ~/.gemini/config/chime.env)
  */
@@ -48,6 +49,7 @@ const ALLOWLIST_KEYS = new Set([
   "GEMINI_CHIME_VOICE",
   "GEMINI_CHIME_TAB_TITLE",
   "GEMINI_CHIME_TAB_TTY",
+  "GEMINI_CHIME_KEEP_AWAKE",
 ]);
 
 function loadConfigFile(env) {
@@ -218,6 +220,142 @@ function findTabTty(platform, env) {
     pid = ppid;
   }
   return fallback;
+}
+
+function findHostPid(platform, env) {
+  const override = Number(env.GEMINI_CHIME_AWAKE_WATCH_PID);
+  if (Number.isInteger(override) && override > 1) return override;
+  if (platform !== "darwin") return 0;
+
+  let pid = process.pid;
+  let fallback = 0;
+  const shells = new Set(["sh", "zsh", "bash", "dash", "ksh", "fish"]);
+  for (let depth = 0; depth < 12 && pid > 1; depth++) {
+    let out;
+    try {
+      out = execFileSync("ps", ["-o", "ppid=,comm=", "-p", String(pid)], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    } catch {
+      break;
+    }
+    if (!out) break;
+    const match = out.match(/^(\d+)\s+(.+)$/);
+    if (!match) break;
+    const ppid = Number(match[1]);
+    const baseComm = path.basename(match[2].trim());
+    if (depth > 0 && pid > 1 && !shells.has(baseComm)) {
+      if (/^(agy|antigravity|language_server)/i.test(baseComm)) {
+        return pid;
+      }
+      if (!fallback) fallback = pid;
+    }
+    pid = ppid;
+  }
+  return fallback;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function readAwakePid(pidFile) {
+  try {
+    const parsed = Number(fs.readFileSync(pidFile, "utf8").trim());
+    return Number.isInteger(parsed) && parsed > 1 ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function acquireKeepAwake(pidFile, platform, env, logPath, conversation, event) {
+  const existing = readAwakePid(pidFile);
+  if (existing && isPidAlive(existing)) {
+    return;
+  }
+  try {
+    fs.unlinkSync(pidFile);
+  } catch {
+    // ignore
+  }
+
+  let child = null;
+  const watchPid = findHostPid(platform, env);
+
+  if (platform === "win32") {
+    const psBin = findInPath("powershell.exe", env, "win32") || "powershell.exe";
+    const maxSec = 43200;
+    const script = [
+      'Add-Type -Namespace Win32 -Name Power -MemberDefinition \'[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);\'',
+      "[Win32.Power]::SetThreadExecutionState(0x80000001) | Out-Null",
+      `$watch = ${watchPid}`,
+      `$deadline = (Get-Date).AddSeconds(${maxSec})`,
+      "while ((Get-Date) -lt $deadline) {",
+      "  if ($watch -gt 1 -and -not (Get-Process -Id $watch -ErrorAction SilentlyContinue)) { break }",
+      "  Start-Sleep -Seconds 5",
+      "}",
+      "[Win32.Power]::SetThreadExecutionState(0x80000000) | Out-Null",
+    ].join("; ");
+    try {
+      child = spawn(
+        psBin,
+        ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encodePsCommand(script)],
+        { env, detached: true, stdio: "ignore", windowsHide: true },
+      );
+    } catch {
+      return;
+    }
+  } else if (platform === "darwin") {
+    const cafBin = findInPath("caffeinate", env, platform);
+    if (!cafBin) return;
+    const args = watchPid > 1 ? ["-i", "-w", String(watchPid)] : ["-i", "-t", "43200"];
+    try {
+      child = spawn(cafBin, args, { env, detached: true, stdio: "ignore", windowsHide: true });
+    } catch {
+      return;
+    }
+  } else {
+    return;
+  }
+
+  if (!child || !child.pid) return;
+  child.on("error", () => {});
+  child.unref();
+
+  try {
+    fs.mkdirSync(path.dirname(pidFile), { recursive: true });
+    fs.writeFileSync(pidFile, String(child.pid), "utf8");
+    appendLog(logPath, `${conversation || "noconv"} ${event} awake acquire pid=${child.pid}`);
+  } catch {
+    try {
+      process.kill(child.pid);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function releaseKeepAwake(pidFile, logPath, conversation, event) {
+  const pid = readAwakePid(pidFile);
+  try {
+    fs.unlinkSync(pidFile);
+  } catch {
+    // ignore
+  }
+  if (!pid) return;
+  try {
+    process.kill(pid);
+    appendLog(logPath, `${conversation || "noconv"} ${event} awake release pid=${pid}`);
+  } catch {
+    // already exited
+  }
 }
 
 function sleepMs(ms) {
@@ -486,8 +624,9 @@ async function runHook() {
   const platform = getPlatform(env);
   const chimeOff = env.GEMINI_CHIME_OFF === "1";
   const tabTitleOn = (env.GEMINI_CHIME_TAB_TITLE ?? "1") === "1";
+  const keepAwakeOn = (env.GEMINI_CHIME_KEEP_AWAKE ?? "1") === "1";
 
-  if (chimeOff && !tabTitleOn) {
+  if (chimeOff && !tabTitleOn && !keepAwakeOn) {
     emitResult(event);
     return;
   }
@@ -526,6 +665,16 @@ async function runHook() {
   const pendingDoneFile = path.join(stateDir, "pending_done");
   const pendingFeedbackFile = path.join(stateDir, "pending_feedback");
   const lastAskFile = path.join(stateDir, "last_ask");
+  const awakePidFile = path.join(stateDir, "awake.pid");
+
+  const acquireAwake = () => {
+    if (!keepAwakeOn) return;
+    acquireKeepAwake(awakePidFile, platform, env, logPath, conversation, event);
+  };
+
+  const releaseAwake = () => {
+    releaseKeepAwake(awakePidFile, logPath, conversation, event);
+  };
 
   const setTabTitle = (icon, tabLabel) => {
     if (!tabTitleOn) return;
@@ -613,6 +762,7 @@ async function runHook() {
 
   switch (event) {
     case "SessionStart": {
+      releaseAwake();
       try {
         fs.rmSync(stateDir, { recursive: true, force: true });
       } catch {
@@ -633,6 +783,7 @@ async function runHook() {
       if (!isSubagent) {
         const { tabLabel } = buildNames(cwd, convTitle);
         setTabTitle("⏳", tabLabel);
+        acquireAwake();
       }
       break;
     }
@@ -642,6 +793,7 @@ async function runHook() {
       if (tool === "ask_question") {
         const { isSubagent, convTitle } = await fetchConversationMeta(conversation, stateDir, env);
         if (!isSubagent) {
+          releaseAwake();
           const { spokenName, tabLabel } = buildNames(cwd, convTitle);
           triggerAsk(spokenName, tabLabel);
         }
@@ -657,6 +809,13 @@ async function runHook() {
           fs.mkdirSync(stateDir, { recursive: true });
           fs.writeFileSync(pendingFeedbackFile, "1", "utf8");
         }
+      } else if (tool === "ask_question") {
+        const { isSubagent, convTitle } = await fetchConversationMeta(conversation, stateDir, env);
+        if (!isSubagent) {
+          const { tabLabel } = buildNames(cwd, convTitle);
+          setTabTitle("⏳", tabLabel);
+          acquireAwake();
+        }
       }
       break;
     }
@@ -669,14 +828,17 @@ async function runHook() {
         const fullyIdle = input.fullyIdle !== false;
 
         if (reason === "USER_CANCELED") {
+          releaseAwake();
           removeIfExists(pendingDoneFile);
           removeIfExists(pendingFeedbackFile);
           setTabTitle("⏹", tabLabel);
         } else if (reason === "ERROR") {
+          releaseAwake();
           removeIfExists(pendingDoneFile);
           removeIfExists(pendingFeedbackFile);
           triggerError(spokenName, tabLabel);
         } else if (fullyIdle) {
+          releaseAwake();
           if (fs.existsSync(pendingFeedbackFile)) {
             removeIfExists(pendingFeedbackFile);
             triggerAsk(spokenName, tabLabel);

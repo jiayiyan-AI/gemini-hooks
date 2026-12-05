@@ -2,7 +2,7 @@
 
 个人 Antigravity / Gemini CLI（`agy`）插件集合，参考 [claude-hooks](../claude-hooks) 设计，**支持 macOS 与 Windows 跨平台**，仅依赖 Node.js（无需 `jq` 或第三方 npm 包）。
 
-## chime — 完成 / 需决策 / 报错提醒 + 终端 Tab 标题同步
+## chime — 完成 / 需决策 / 报错提醒 + 终端 Tab 标题同步 + 任务防休眠
 
 ### 1. 三类提醒（默认语音播报，支持切回系统音效）
 
@@ -24,6 +24,18 @@
 - **子会话过滤**：若可通过本地 `ConversationService/GetConversation` 获取会话元数据且 `metadata.parentConversationId` 非空，直接静默且不改 Tab 标题。
 - **延迟防抖（`DONE_DELAY`）**：`Stop` 后默认等待 3 秒；期间同会话触发 `PreInvocation`（新一轮开始）则取消本次 DONE。
 - **平台边界**：Antigravity 当前无 `PermissionRequest` / `Notification` hook 事件，为避免误放行权限，`PreToolUse` 仅匹配 `ask_question`，不会拦截普通工具的权限弹窗。
+
+### 1.5 任务执行防休眠（默认开启，允许正常熄屏锁屏）
+
+当主会话正在执行任务时，自动阻止笔记本进入系统空闲休眠（不影响正常熄屏和锁屏），直到任务需要你决策或执行完成/报错/取消后立即释放：
+
+- **持有时机**：`PreInvocation`（模型开始执行）、`PostToolUse(ask_question)`（回答完问题继续执行），以及 `Stop` 且 `fullyIdle=false`（后台任务或子 agent 仍在运行）期间。
+- **释放时机**：`PreToolUse(ask_question)`（等待决策）、带 `RequestFeedback=true` 的 Artifact `Stop`（等待审批）、正常完成 `Stop(fullyIdle=true)`、报错 `ERROR`、用户取消 `USER_CANCELED`。
+- **多窗口互不干扰**：每个主会话独立维护自己的防休眠锁（`awake.pid`），由操作系统原生引用计数；某个窗口结束或等待决策不会影响其他正在跑任务的窗口。
+- **平台实现**：
+  - **macOS**：调用系统自带 `caffeinate -i -w <agyPid>`，绑定所属 `agy` 进程存活，即使终端强制关闭或进程崩溃也会自动退出不残留（注：无外接显示器时合盖触发的硬件级合盖休眠不受 `-i` 控制）。
+  - **Windows**：通过隐藏窗口的 PowerShell 调用 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` 保持系统不休眠，释放或超时时自动恢复。
+- **开关控制**：默认开启（`GEMINI_CHIME_KEEP_AWAKE=1`），可在 `chime.env` 或环境变量中设为 `0` 关闭；与 `GEMINI_CHIME_OFF=1` 独立，静音时仍可防休眠。
 
 ---
 
@@ -52,7 +64,7 @@ GEMINI_CHIME_REPEAT=3
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `GEMINI_CHIME_OFF` | `0` | 设为 `1` 关闭语音与提示音（macOS 下不影响 Tab 标题同步） |
+| `GEMINI_CHIME_OFF` | `0` | 设为 `1` 关闭语音与提示音（不影响 Tab 标题同步与防休眠） |
 | `GEMINI_CHIME_SAY` | `1` | 默认 `1` 语音播报窗口名；设为 `0` 改为播放提示音 |
 | `GEMINI_CHIME_VOICE` | `Tingting` | 语音名称（macOS 传给 `say -v`；Windows 按子串匹配已安装语音，未命中则用默认语音） |
 | `GEMINI_CHIME_DONE` | macOS `Hero.aiff` / Win `chimes.wav` | 完成音（留空 `""` 可单独静音） |
@@ -64,6 +76,7 @@ GEMINI_CHIME_REPEAT=3
 | `GEMINI_CHIME_ASK_DEDUP` | `10` | 同一阻塞在多少秒内只响一次 |
 | `GEMINI_CHIME_DONE_DELAY` | `3` | 完成提示延后秒数，期间触发 `PreInvocation` 则取消 |
 | `GEMINI_CHIME_TAB_TITLE` | `1` | macOS 设为 `0` 关闭终端 Tab 标题同步（Windows 自动忽略） |
+| `GEMINI_CHIME_KEEP_AWAKE` | `1` | 默认 `1` 执行任务时防系统空闲休眠（允许熄屏锁屏）；设为 `0` 关闭 |
 | `GEMINI_CHIME_LOG` | 空 | 指定日志路径，每次播报追加一行便于排查 |
 | `GEMINI_CHIME_CONFIG` | `~/.gemini/config/chime.env` | 自定义配置文件路径 |
 

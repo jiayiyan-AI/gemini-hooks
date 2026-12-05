@@ -1,7 +1,7 @@
 {
   "name": "chime",
-  "description": "Cross-platform (macOS & Windows) voice and sound cue plugin for Antigravity / Gemini CLI. Speaks the session/project title by default when the main agent finishes, needs your decision, or stops with an error (GEMINI_CHIME_SAY=1), or plays configurable system sounds (GEMINI_CHIME_SAY=0). Also syncs terminal tab titles on macOS. Zero external dependencies beyond Node.js.",
-  "version": "1.1.0",
+  "description": "Cross-platform (macOS & Windows) voice/sound cue, terminal tab-title sync, and idle-sleep prevention plugin for Antigravity / Gemini CLI. Keeps the laptop awake (allowing normal display sleep/lock) while the main agent is busy, releasing automatically when waiting for your decision or finished. Zero external dependencies beyond Node.js.",
+  "version": "1.2.0",
   "author": {
     "name": "yanjiayi"
   }

@@ -44,6 +44,7 @@ printf 'say[%s]:%s\\n' "$2" "$3" >> "$CHIME_TEST_LOG"
 );
 
 // Stub powershell.exe: decode UTF-16LE -EncodedCommand and log it as one line.
+// For keep-awake scripts (SetThreadExecutionState), log to CHIME_AWAKE_LOG and stay alive until killed.
 writeStub(
   "powershell.exe",
   `#!${process.execPath}
@@ -51,7 +52,28 @@ const fs = require("node:fs");
 const idx = process.argv.indexOf("-EncodedCommand");
 const encoded = idx >= 0 ? process.argv[idx + 1] : "";
 const decoded = Buffer.from(encoded, "base64").toString("utf16le");
-fs.appendFileSync(process.env.CHIME_TEST_LOG, "ps:" + decoded + "\\n", "utf8");
+if (decoded.includes("SetThreadExecutionState")) {
+  if (process.env.CHIME_AWAKE_LOG) {
+    fs.appendFileSync(process.env.CHIME_AWAKE_LOG, "ps-awake:" + decoded + "\\n", "utf8");
+  }
+  const timer = setTimeout(() => process.exit(0), 15000);
+  process.on("SIGTERM", () => { clearTimeout(timer); process.exit(0); });
+} else {
+  fs.appendFileSync(process.env.CHIME_TEST_LOG, "ps:" + decoded + "\\n", "utf8");
+}
+`,
+);
+
+// Stub caffeinate: log args to CHIME_AWAKE_LOG and stay alive until SIGTERM (max 15s).
+writeStub(
+  "caffeinate",
+  `#!${process.execPath}
+const fs = require("node:fs");
+if (process.env.CHIME_AWAKE_LOG) {
+  fs.appendFileSync(process.env.CHIME_AWAKE_LOG, "caffeinate:" + process.argv.slice(2).join(" ") + "\\n", "utf8");
+}
+const timer = setTimeout(() => process.exit(0), 15000);
+process.on("SIGTERM", () => { clearTimeout(timer); process.exit(0); });
 `,
 );
 
@@ -77,8 +99,10 @@ function sleep(ms) {
 function createEnv(overrides = {}) {
   const testTmp = fs.mkdtempSync(path.join(os.tmpdir(), "chime-case-"));
   const logFile = path.join(testTmp, "played.log");
+  const awakeLogFile = path.join(testTmp, "awake.log");
   const ttyFile = path.join(testTmp, "tty");
   fs.writeFileSync(logFile, "", "utf8");
+  fs.writeFileSync(awakeLogFile, "", "utf8");
   fs.writeFileSync(ttyFile, "", "utf8");
 
   const env = {
@@ -88,6 +112,7 @@ function createEnv(overrides = {}) {
     TEMP: testTmp,
     TMP: testTmp,
     CHIME_TEST_LOG: logFile,
+    CHIME_AWAKE_LOG: awakeLogFile,
     GEMINI_CHIME_PLATFORM: "darwin",
     GEMINI_CHIME_TAB_TTY: ttyFile,
     GEMINI_CHIME_CONFIG: path.join(testTmp, "no-config.env"),
@@ -95,12 +120,13 @@ function createEnv(overrides = {}) {
     GEMINI_CHIME_GAP: "0",
     GEMINI_CHIME_DONE_DELAY: "0",
     GEMINI_CHIME_SAY: "0",
+    GEMINI_CHIME_KEEP_AWAKE: "0",
     ...overrides,
   };
   for (const [k, v] of Object.entries(env)) {
     if (v === undefined) delete env[k];
   }
-  return { testTmp, logFile, ttyFile, env };
+  return { testTmp, logFile, awakeLogFile, ttyFile, env };
 }
 
 function send(ctx, payload, extraEnv = {}) {
@@ -198,6 +224,45 @@ const evSimple = (hookEventName, cid = "c1", cwd = "/w/ipab") => ({
   conversationId: cid,
   cwd,
 });
+
+const evPostTool = (tool, cid = "c1", cwd = "/w/ipab") => ({
+  hookEventName: "PostToolUse",
+  conversationId: cid,
+  cwd,
+  toolCall: { id: "t1", name: tool, args: {} },
+});
+
+function awakePidFileFor(ctx, cid = "c1") {
+  return path.join(ctx.testTmp, "gemini-chime", cid, "awake.pid");
+}
+
+function getAwakePid(ctx, cid = "c1") {
+  try {
+    const n = Number(fs.readFileSync(awakePidFileFor(ctx, cid), "utf8").trim());
+    return Number.isInteger(n) && n > 1 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function isAlive(pid) {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitDead(pid, timeoutMs = 1500) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isAlive(pid)) return true;
+    await sleep(30);
+  }
+  return !isAlive(pid);
+}
 
 console.log("gemini-hooks chime/hooks/sound.mjs behaviour");
 
@@ -561,6 +626,134 @@ mockConvResponse = null;
   await send(ctx, evStop("NO_TOOL_CALL", true, "c1", "C:\\work\\ipab"));
   const out = await played(ctx);
   checkIncludes("Windows short WAV name resolves under SystemRoot\\Media", "C:\\Windows\\Media\\tada.wav", out);
+}
+
+// --- Keep-awake lifecycle (macOS + Windows) ---------------------------------
+{
+  const ctx = createEnv({
+    GEMINI_CHIME_KEEP_AWAKE: undefined, // default ON
+    GEMINI_CHIME_AWAKE_WATCH_PID: String(process.pid),
+  });
+  await send(ctx, evSimple("SessionStart"));
+  check("SessionStart does not acquire keep-awake yet", 0, getAwakePid(ctx));
+
+  await send(ctx, evSimple("PreInvocation"));
+  const pid1 = getAwakePid(ctx);
+  check("PreInvocation (default KEEP_AWAKE unset) spawns caffeinate", true, pid1 > 1 && isAlive(pid1));
+  const awakeLines = await waitLines(ctx.awakeLogFile, 1);
+  check("macOS caffeinate uses -i -w <hostPid> (allows display sleep)", `caffeinate:-i -w ${process.pid}`, awakeLines[0] || "");
+
+  // Second PreInvocation reuses the same live holder without respawning.
+  await send(ctx, evSimple("PreInvocation"));
+  check("repeated PreInvocation reuses live caffeinate pid", pid1, getAwakePid(ctx));
+
+  // PreToolUse(ask_question) releases keep-awake while waiting for user decision.
+  await send(ctx, evPreTool("ask_question"));
+  check("PreToolUse(ask_question) removes awake.pid", 0, getAwakePid(ctx));
+  check("PreToolUse(ask_question) terminates caffeinate", true, await waitDead(pid1));
+
+  // PostToolUse(ask_question) immediately re-acquires keep-awake once answered.
+  await send(ctx, evPostTool("ask_question"));
+  const pid2 = getAwakePid(ctx);
+  check("PostToolUse(ask_question) re-acquires keep-awake", true, pid2 > 1 && isAlive(pid2));
+  check("PostToolUse(ask_question) restores tab title to ⏳ ipab", "⏳ ipab", lastTab(ctx));
+
+  // Stop(fullyIdle=false) keeps awake while background tasks / subagents run.
+  await send(ctx, evStop("NO_TOOL_CALL", false));
+  check("Stop(fullyIdle=false) keeps awake holder alive", pid2, getAwakePid(ctx));
+  check("Stop(fullyIdle=false) caffeinate still running", true, isAlive(pid2));
+
+  // Stop(fullyIdle=true) releases keep-awake.
+  await send(ctx, evStop("NO_TOOL_CALL", true));
+  check("Stop(fullyIdle=true) removes awake.pid", 0, getAwakePid(ctx));
+  check("Stop(fullyIdle=true) terminates caffeinate", true, await waitDead(pid2));
+}
+
+// ERROR, USER_CANCELED, and RequestFeedback Stop all release keep-awake
+{
+  const ctx = createEnv({ GEMINI_CHIME_KEEP_AWAKE: "1" });
+  await send(ctx, evSimple("PreInvocation"));
+  const pidErr = getAwakePid(ctx);
+  check("PreInvocation acquires before ERROR", true, isAlive(pidErr));
+  await send(ctx, evStop("ERROR", true));
+  check("Stop(ERROR) terminates keep-awake", true, await waitDead(pidErr));
+
+  await send(ctx, evSimple("PreInvocation"));
+  const pidCancel = getAwakePid(ctx);
+  check("PreInvocation acquires before USER_CANCELED", true, isAlive(pidCancel));
+  await send(ctx, evStop("USER_CANCELED", true));
+  check("Stop(USER_CANCELED) terminates keep-awake", true, await waitDead(pidCancel));
+
+  await send(ctx, evSimple("PreInvocation"));
+  const pidFb = getAwakePid(ctx);
+  await send(ctx, evPostWrite("write_file", true));
+  check("PostToolUse(RequestFeedback) stays awake until Stop", true, isAlive(pidFb));
+  await send(ctx, evStop("NO_TOOL_CALL", true));
+  check("Stop with RequestFeedback terminates keep-awake", true, await waitDead(pidFb));
+}
+
+// Multi-session isolation: finishing c1 does not release c2
+{
+  const ctx = createEnv({ GEMINI_CHIME_KEEP_AWAKE: "1" });
+  await send(ctx, evSimple("PreInvocation", "c1", "/w/a"));
+  await send(ctx, evSimple("PreInvocation", "c2", "/w/b"));
+  const pid1 = getAwakePid(ctx, "c1");
+  const pid2 = getAwakePid(ctx, "c2");
+  check("two sessions hold independent caffeinate processes", true, isAlive(pid1) && isAlive(pid2) && pid1 !== pid2);
+
+  await send(ctx, evStop("NO_TOOL_CALL", true, "c1", "/w/a"));
+  check("stopping c1 terminates c1 caffeinate", true, await waitDead(pid1));
+  check("stopping c1 keeps c2 caffeinate alive", true, isAlive(pid2));
+
+  await send(ctx, evStop("NO_TOOL_CALL", true, "c2", "/w/b"));
+  check("stopping c2 terminates c2 caffeinate", true, await waitDead(pid2));
+}
+
+// GEMINI_CHIME_KEEP_AWAKE=0 disables keep-awake; GEMINI_CHIME_OFF=1 still allows keep-awake
+{
+  const ctx = createEnv({ GEMINI_CHIME_KEEP_AWAKE: "0" });
+  await send(ctx, evSimple("PreInvocation"));
+  check("GEMINI_CHIME_KEEP_AWAKE=0 does not spawn caffeinate", 0, getAwakePid(ctx));
+
+  const ctxMuted = createEnv({ GEMINI_CHIME_OFF: "1", GEMINI_CHIME_TAB_TITLE: "0", GEMINI_CHIME_KEEP_AWAKE: "1" });
+  await send(ctxMuted, evSimple("PreInvocation"));
+  const pidMuted = getAwakePid(ctxMuted);
+  check("GEMINI_CHIME_OFF=1 still keeps awake when KEEP_AWAKE=1", true, isAlive(pidMuted));
+  await send(ctxMuted, evStop("NO_TOOL_CALL", true));
+  check("muted session still releases keep-awake on Stop", true, await waitDead(pidMuted));
+}
+
+// Subagent conversations do not acquire keep-awake
+{
+  mockConvResponse = {
+    id: "sub2",
+    metadata: { parentConversationId: "parent1" },
+    annotations: { title: "Subagent" },
+  };
+  const ctx = createEnv({
+    GEMINI_CHIME_KEEP_AWAKE: "1",
+    ANTIGRAVITY_LS_ADDRESS: lsAddress,
+    ANTIGRAVITY_CSRF_TOKEN: "tok",
+  });
+  await send(ctx, evSimple("PreInvocation", "sub2", "/w/ipab"));
+  check("subagent PreInvocation does not acquire keep-awake", 0, getAwakePid(ctx, "sub2"));
+  mockConvResponse = null;
+}
+
+// Windows (win32) keep-awake uses SetThreadExecutionState(0x80000001) and releases on Stop
+{
+  const ctx = createEnv({
+    GEMINI_CHIME_PLATFORM: "win32",
+    GEMINI_CHIME_KEEP_AWAKE: "1",
+    GEMINI_CHIME_TAB_TTY: undefined,
+  });
+  await send(ctx, evSimple("PreInvocation", "c1", "C:\\work\\ipab"));
+  const winPid = getAwakePid(ctx);
+  check("Windows PreInvocation spawns keep-awake powershell", true, winPid > 1 && isAlive(winPid));
+  const winLines = await waitLines(ctx.awakeLogFile, 1);
+  checkIncludes("Windows keep-awake uses ES_CONTINUOUS|ES_SYSTEM_REQUIRED (0x80000001)", "SetThreadExecutionState(0x80000001)", winLines.join("\n"));
+  await send(ctx, evStop("NO_TOOL_CALL", true, "c1", "C:\\work\\ipab"));
+  check("Windows Stop terminates keep-awake powershell", true, await waitDead(winPid));
 }
 
 server.close();
