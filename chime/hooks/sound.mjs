@@ -519,15 +519,71 @@ function spawnDetachedWorker(job, env) {
   child.unref();
 }
 
-async function fetchConversationMeta(conversation, stateDir, env) {
+function detectSubagentFromTranscript(transcriptPath) {
+  if (!transcriptPath) return null;
+  let fd;
+  try {
+    fd = fs.openSync(transcriptPath, "r");
+  } catch {
+    return null;
+  }
+  try {
+    const chunkSize = 65536;
+    const buf = Buffer.alloc(chunkSize);
+    const bytesRead = fs.readSync(fd, buf, 0, chunkSize, 0);
+    if (bytesRead <= 0) return null;
+    const text = buf.toString("utf8", 0, bytesRead);
+    const nl = text.indexOf("\n");
+    const firstLine = (nl >= 0 ? text.slice(0, nl) : text).trim();
+    if (!firstLine) return null;
+
+    try {
+      const entry = JSON.parse(firstLine);
+      if (entry?.source === "SYSTEM" || entry?.type === "SYSTEM_MESSAGE") {
+        return true;
+      }
+      if (entry?.type === "USER_INPUT" || (typeof entry?.source === "string" && entry.source.startsWith("USER"))) {
+        return false;
+      }
+      return null;
+    } catch {
+      // If a single first line exceeded chunkSize, inspect its leading metadata fields.
+      if (nl < 0 && bytesRead === chunkSize) {
+        const head = firstLine.slice(0, 512);
+        if (/"source"\s*:\s*"SYSTEM"/.test(head) || /"type"\s*:\s*"SYSTEM_MESSAGE"/.test(head)) {
+          return true;
+        }
+        if (/"type"\s*:\s*"USER_INPUT"/.test(head) || /"source"\s*:\s*"USER/.test(head)) {
+          return false;
+        }
+      }
+      return null;
+    }
+  } catch {
+    return null;
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function fetchConversationMeta(conversation, transcriptPath, stateDir, env) {
   let isSubagent = false;
   let convTitle = "";
   if (!conversation) return { isSubagent, convTitle };
 
   const subFile = path.join(stateDir, "is_subagent");
+  let cachedSub = null;
   try {
-    if (fs.readFileSync(subFile, "utf8").trim() === "1") {
+    const cached = fs.readFileSync(subFile, "utf8").trim();
+    if (cached === "1") {
       return { isSubagent: true, convTitle: "" };
+    }
+    if (cached === "0") {
+      cachedSub = false;
     }
   } catch {
     // not cached yet
@@ -535,31 +591,48 @@ async function fetchConversationMeta(conversation, stateDir, env) {
 
   const lsAddr = env.ANTIGRAVITY_LS_ADDRESS;
   const csrf = env.ANTIGRAVITY_CSRF_TOKEN;
-  if (!lsAddr || !csrf) return { isSubagent, convTitle };
-
-  try {
-    const resp = await fetch(
-      `http://${lsAddr}/product.v1.ConversationService/GetConversation`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Connect-Protocol-Version": "1",
-          "x-antigravity-csrf-token": csrf,
+  if (lsAddr && csrf) {
+    try {
+      const resp = await fetch(
+        `http://${lsAddr}/product.v1.ConversationService/GetConversation`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf,
+          },
+          body: JSON.stringify({ conversationId: conversation }),
+          signal: AbortSignal.timeout(500),
         },
-        body: JSON.stringify({ conversationId: conversation }),
-        signal: AbortSignal.timeout(500),
-      },
-    );
-    if (!resp.ok) return { isSubagent, convTitle };
-    const data = await resp.json();
-    const parent = data?.metadata?.parentConversationId;
-    convTitle = typeof data?.annotations?.title === "string" ? data.annotations.title : "";
-    isSubagent = Boolean(parent);
-    fs.mkdirSync(stateDir, { recursive: true });
-    fs.writeFileSync(subFile, isSubagent ? "1" : "0", "utf8");
-  } catch {
-    // ignore unreachable LS
+      );
+      if (resp.ok) {
+        const data = await resp.json();
+        const parent = data?.metadata?.parentConversationId;
+        convTitle = typeof data?.annotations?.title === "string" ? data.annotations.title : "";
+        isSubagent = Boolean(parent);
+        fs.mkdirSync(stateDir, { recursive: true });
+        fs.writeFileSync(subFile, isSubagent ? "1" : "0", "utf8");
+        return { isSubagent, convTitle };
+      }
+    } catch {
+      // ignore unreachable LS and fall back to transcript inspection
+    }
+  }
+
+  if (cachedSub !== null) {
+    return { isSubagent: cachedSub, convTitle };
+  }
+
+  const detected = detectSubagentFromTranscript(transcriptPath);
+  if (detected !== null) {
+    isSubagent = detected;
+    try {
+      fs.mkdirSync(stateDir, { recursive: true });
+      fs.writeFileSync(subFile, isSubagent ? "1" : "0", "utf8");
+    } catch {
+      // ignore
+    }
   }
   return { isSubagent, convTitle };
 }
@@ -633,6 +706,7 @@ async function runHook() {
 
   const conversation = typeof input.conversationId === "string" ? input.conversationId : "";
   const cwd = typeof input.cwd === "string" ? input.cwd : "";
+  const transcriptPath = typeof input.transcriptPath === "string" ? input.transcriptPath : "";
 
   const defaults = defaultSounds(platform, env);
   const doneSound = resolveSound(
@@ -768,7 +842,7 @@ async function runHook() {
       } catch {
         // ignore
       }
-      const { isSubagent, convTitle } = await fetchConversationMeta(conversation, stateDir, env);
+      const { isSubagent, convTitle } = await fetchConversationMeta(conversation, transcriptPath, stateDir, env);
       if (!isSubagent) {
         const { tabLabel } = buildNames(cwd, convTitle);
         setTabTitle("⏳", tabLabel);
@@ -779,7 +853,7 @@ async function runHook() {
     case "PreInvocation": {
       // Cancel pending deferred DONE; keep pending_feedback until Stop.
       removeIfExists(pendingDoneFile);
-      const { isSubagent, convTitle } = await fetchConversationMeta(conversation, stateDir, env);
+      const { isSubagent, convTitle } = await fetchConversationMeta(conversation, transcriptPath, stateDir, env);
       if (!isSubagent) {
         const { tabLabel } = buildNames(cwd, convTitle);
         setTabTitle("⏳", tabLabel);
@@ -791,7 +865,7 @@ async function runHook() {
     case "PreToolUse": {
       const tool = input?.toolCall?.name;
       if (tool === "ask_question") {
-        const { isSubagent, convTitle } = await fetchConversationMeta(conversation, stateDir, env);
+        const { isSubagent, convTitle } = await fetchConversationMeta(conversation, transcriptPath, stateDir, env);
         if (!isSubagent) {
           releaseAwake();
           const { spokenName, tabLabel } = buildNames(cwd, convTitle);
@@ -810,7 +884,7 @@ async function runHook() {
           fs.writeFileSync(pendingFeedbackFile, "1", "utf8");
         }
       } else if (tool === "ask_question") {
-        const { isSubagent, convTitle } = await fetchConversationMeta(conversation, stateDir, env);
+        const { isSubagent, convTitle } = await fetchConversationMeta(conversation, transcriptPath, stateDir, env);
         if (!isSubagent) {
           const { tabLabel } = buildNames(cwd, convTitle);
           setTabTitle("⏳", tabLabel);
@@ -821,7 +895,7 @@ async function runHook() {
     }
 
     case "Stop": {
-      const { isSubagent, convTitle } = await fetchConversationMeta(conversation, stateDir, env);
+      const { isSubagent, convTitle } = await fetchConversationMeta(conversation, transcriptPath, stateDir, env);
       if (!isSubagent) {
         const { spokenName, tabLabel } = buildNames(cwd, convTitle);
         const reason = typeof input.terminationReason === "string" ? input.terminationReason : "";

@@ -21,7 +21,7 @@
 其他行为说明：
 - **用户主动取消（`USER_CANCELED`）**：静音，macOS Tab 图标切为 `⏹`。
 - **后台任务 / 子 agent 运行中（`fullyIdle=false`）**：压住 DONE，等后台全部结束后唤醒主会话的最终 `Stop` 再播报。
-- **子会话过滤**：若可通过本地 `ConversationService/GetConversation` 获取会话元数据且 `metadata.parentConversationId` 非空，直接静默且不改 Tab 标题。
+- **子会话过滤**：优先通过本地 `ConversationService/GetConversation` 检查 `metadata.parentConversationId`；当 hook 进程无 LS 环境变量或服务不可达时，自动回退读取 `transcriptPath` 首条记录（`source="SYSTEM"` / `type="SYSTEM_MESSAGE"` 即判定为 subagent），命中后直接静默、不改 Tab 标题且不申请防休眠。
 - **延迟防抖（`DONE_DELAY`）**：`Stop` 后默认等待 3 秒；期间同会话触发 `PreInvocation`（新一轮开始）则取消本次 DONE。
 - **平台边界**：Antigravity 当前无 `PermissionRequest` / `Notification` hook 事件，为避免误放行权限，`PreToolUse` 仅匹配 `ask_question`，不会拦截普通工具的权限弹窗。
 

@@ -1,7 +1,7 @@
 {
   "name": "chime",
   "description": "Cross-platform (macOS & Windows) voice/sound cue, terminal tab-title sync, and idle-sleep prevention plugin for Antigravity / Gemini CLI. Keeps the laptop awake (allowing normal display sleep/lock) while the main agent is busy, releasing automatically when waiting for your decision or finished. Zero external dependencies beyond Node.js.",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": {
     "name": "yanjiayi"
   }

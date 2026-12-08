@@ -567,6 +567,83 @@ console.log("gemini-hooks chime/hooks/sound.mjs behaviour");
 }
 mockConvResponse = null;
 
+// --- Transcript fallback: subagent detection without LS env vars ------------
+{
+  const ctx = createEnv({ GEMINI_CHIME_KEEP_AWAKE: "1" });
+  const subTranscript = path.join(ctx.testTmp, "sub-transcript.jsonl");
+  fs.writeFileSync(
+    subTranscript,
+    JSON.stringify({
+      step_index: 0,
+      source: "SYSTEM",
+      type: "SYSTEM_MESSAGE",
+      content: "The following is a <SYSTEM_MESSAGE> not actually sent by the user.",
+    }) + "\n",
+    "utf8",
+  );
+  await send(ctx, { ...evSimple("PreInvocation", "sub-tr", "/w/kick-ball"), transcriptPath: subTranscript });
+  check("transcript fallback: subagent PreInvocation does not acquire keep-awake", 0, getAwakePid(ctx, "sub-tr"));
+  check("transcript fallback: subagent PreInvocation does not write tab title", "", lastTab(ctx));
+
+  await send(ctx, { ...evStop("NO_TOOL_CALL", true, "sub-tr", "/w/kick-ball"), transcriptPath: subTranscript });
+  await send(ctx, { ...evPreTool("ask_question", "sub-tr", "/w/kick-ball"), transcriptPath: subTranscript });
+  check("transcript fallback: subagent Stop/ASK -> silent", "", await played(ctx, 1, 350));
+  check("transcript fallback: subagent Stop does not write tab title", "", lastTab(ctx));
+
+  // Cached is_subagent=1 keeps subsequent events silent even without transcriptPath
+  await send(ctx, evStop("NO_TOOL_CALL", true, "sub-tr", "/w/kick-ball"));
+  check("transcript fallback: cached is_subagent=1 stays silent", "", await played(ctx, 1, 350));
+}
+
+{
+  const ctx = createEnv();
+  const mainTranscript = path.join(ctx.testTmp, "main-transcript.jsonl");
+  fs.writeFileSync(
+    mainTranscript,
+    JSON.stringify({
+      step_index: 0,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      content: "<USER_REQUEST>\nhello\n</USER_REQUEST>",
+    }) + "\n",
+    "utf8",
+  );
+  await send(ctx, { ...evStop("NO_TOOL_CALL", true, "main-tr", "/w/kick-ball"), transcriptPath: mainTranscript });
+  check("transcript fallback: main session (USER_INPUT) still rings DONE", "Hero.aiff", await played(ctx));
+  check("transcript fallback: main session updates tab title", "✅ kick-ball", lastTab(ctx));
+}
+
+{
+  const ctx = createEnv();
+  const hugeSubTranscript = path.join(ctx.testTmp, "huge-sub-transcript.jsonl");
+  fs.writeFileSync(
+    hugeSubTranscript,
+    JSON.stringify({
+      step_index: 0,
+      source: "SYSTEM",
+      type: "SYSTEM_MESSAGE",
+      content: "x".repeat(80000),
+    }) + "\n",
+    "utf8",
+  );
+  await send(ctx, { ...evStop("NO_TOOL_CALL", true, "huge-sub", "/w/kick-ball"), transcriptPath: hugeSubTranscript });
+  check("transcript fallback: >64KB first line subagent still silent", "", await played(ctx, 1, 350));
+}
+
+{
+  const ctx = createEnv();
+  const delayedTranscript = path.join(ctx.testTmp, "delayed-sub-transcript.jsonl");
+  // SessionStart fires before transcript.jsonl exists; must not cache is_subagent=0.
+  await send(ctx, { ...evSimple("SessionStart", "sub-delay", "/w/kick-ball"), transcriptPath: delayedTranscript });
+  fs.writeFileSync(
+    delayedTranscript,
+    JSON.stringify({ step_index: 0, source: "SYSTEM", type: "SYSTEM_MESSAGE", content: "subtask" }) + "\n",
+    "utf8",
+  );
+  await send(ctx, { ...evStop("NO_TOOL_CALL", true, "sub-delay", "/w/kick-ball"), transcriptPath: delayedTranscript });
+  check("transcript fallback: SessionStart before transcript does not poison cache", "", await played(ctx, 1, 350));
+}
+
 // --- Windows (win32) cross-platform paths -----------------------------------
 {
   const ctx = createEnv({
